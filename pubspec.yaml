@@ -1,25 +1,17 @@
 name: rapid_aid
-description: "RapidAid - Accessible AI First-Response Emergency Assistant"
+description: "RapidAid Emergency First-Response Guidance System"
 publish_to: 'none'
-
 version: 1.0.0+1
 
 environment:
-  sdk: ^3.5.0
+  sdk: '>=3.4.0 <4.0.0'
 
 dependencies:
   flutter:
     sdk: flutter
-
-  # Icons & Styling
   cupertino_icons: ^1.0.8
-
-  # Networking & Emergency Call Handling
   http: ^1.2.2
-  url_launcher: ^6.3.1
-
-  # Location Services
-  geolocator: ^13.0.1
+  video_player: ^2.9.2
 
 dev_dependencies:
   flutter_test:
@@ -28,6 +20,6 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-
   assets:
     - assets/images/
+    - assets/videos/

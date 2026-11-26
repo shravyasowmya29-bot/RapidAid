@@ -1,13 +1,11 @@
 import io
-import re
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from typing import Optional, List
 from gtts import gTTS
 
-app = FastAPI(title="RapidAid EMD Dispatch Engine", version="6.0")
+app = FastAPI(title="RapidAid EMD Dispatcher Engine", version="3.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -17,265 +15,277 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-class EMDRequest(BaseModel):
-    user_speech: str
+class ScenarioRequest(BaseModel):
+    text: str
     language: str = "en"
-    country: str = "IN"  # "IN" (112) or "US" (911)
-    session_stage: str = "INITIAL"
-    emergency_card: Optional[str] = None
+    session_stage: str = "INTAKE"
+    country_mode: str = "IN"
+    confidence_mode: str = "PANIC"  # "CONFIDENT", "PANIC", "HELPER"
+    pending_protocol: str = ""
 
-def detect_script(text: str) -> str:
+SUPPORTED_LANGS = {"en", "kn", "te", "hi", "ta", "ml"}
+
+def detect_indic_language(text: str, fallback_lang: str) -> str:
     for ch in text:
         code = ord(ch)
-        if 0x0C00 <= code <= 0x0C7F: return "te"
-        if 0x0B80 <= code <= 0x0BFF: return "ta"
-        if 0x0C80 <= code <= 0x0CFF: return "kn"
-        if 0x0900 <= code <= 0x097F: return "hi"
-        if 0x0D00 <= code <= 0x0D7F: return "ml"
-    return "en"
+        if 0x0C80 <= code <= 0x0CFF:
+            return "kn"
+        if 0x0C00 <= code <= 0x0C7F:
+            return "te"
+        if 0x0900 <= code <= 0x097F:
+            return "hi"
+        if 0x0B80 <= code <= 0x0BFF:
+            return "ta"
+        if 0x0D00 <= code <= 0x0D7F:
+            return "ml"
+    return fallback_lang if fallback_lang in SUPPORTED_LANGS else "en"
 
-# Strict Dispatcher Pre-Arrival Phrasing (Zero Filler Words)
-DISPATCHER_SCRIPTS = {
-    "SPEAKER_REMINDER": {
-        "en": "Put your phone on speakerphone right now and place it next to the patient. Tell me: Is the person awake or responding?",
-        "kn": "ನಿಮ್ಮ ಫೋನ್ ಅನ್ನು ಈಗಲೇ ಸ್ಪೀಕರ್‌ನಲ್ಲಿ ಇರಿಸಿ ಮತ್ತು ವ್ಯಕ್ತಿಯ ಪಕ್ಕದಲ್ಲಿಡಿ. ತಿಳಿಸಿ: ವ್ಯಕ್ತಿ ಎಚ್ಚರವಾಗಿದ್ದಾರಾ?",
-        "hi": "फोन को तुरंत स्पीकर पर डालें और मरीज के पास रखें। बताएं: क्या मरीज होश में है?",
-        "ta": "போனை உடனே ஸ்பீக்கரில் போட்டு நபர் அருகில் வைக்கவும். சொல்லுங்கள்: நபர் சுயநினைவோடு உள்ளாரா?",
-        "te": "ఫోన్‌ను ఇప్పుడే స్పీకర్‌లో పెట్టి బాధితుడి పక్కన ఉంచండి. చెప్పండి: ఆ వ్యక్తి స్పృహలో ఉన్నారా?",
-        "ml": "ഫോൺ ഇപ്പോൾ തന്നെ സ്പീക്കറിലാക്കി രോഗിയുടെ അടുത്ത് വെയ്ക്കുക. പറയൂ: ബോധമുണ്ടോ?"
+def classify_protocol(text: str) -> str:
+    t = text.lower()
+    has_helmet = any(k in t for k in ["helmet", "bike", "biker", "motorcycle", "ಹೆಲ್ಮೆಟ್", "బైక్", "हेलमेट", "ஹெல்மெட்", "ഹെൽമെറ്റ്"])
+    has_bleed = any(k in t for k in ["bleed", "blood", "cut", "wound", "ರಕ್ತ", "రక్తం", "खून", "रक्त", "இரத்தம்", "രക്തം"])
+    if has_helmet and has_bleed:
+        return "BLEEDING_AND_HELMET"
+    if any(k in t for k in ["seizure", "convulsion", "shaking", "fits", "ಮೂರ್ಛೆ", "ಫಿಟ್ಸ್", "మూర్ఛ", "दौरा", "मिर्गी", "வலிப்பு", "അപസ്മാരം"]):
+        return "SEIZURE"
+    if any(k in t for k in ["chok", "swallow", "airway", "ಉಸಿರು", "గొంతు", "दम", "गले", "மூச்சு", "ശ്വാസം"]):
+        return "CHOKING"
+    if any(k in t for k in ["neck", "spine", "spinal", "fell", "ಕುತ್ತಿಗೆ", "ಬೆನ್ನು", "మెడ", "गर्दन", "रीढ़", "கழுத்து", "കഴുത്ത്"]):
+        return "SPINAL_CAUTION"
+    if has_bleed:
+        return "BLEEDING"
+    if any(k in t for k in ["cpr", "heart", "pulse", "not breathing", "unresponsive", "collapsed"]):
+        return "CPR"
+    return ""
+
+DISPATCH_QUESTIONS = {
+    "CONSCIOUSNESS": {
+        "en": {
+            "panic": "Stay calm, I am right here with you. Step 1: Tap their shoulders firmly and shout 'Are you okay?' — Are they awake or responding?",
+            "confident": "Dispatcher Check 1: Tap shoulders and shout. Is the victim responsive?",
+            "options": ["YES — AWAKE", "NO — UNRESPONSIVE", "NOT SURE"],
+        },
+        "kn": {
+            "panic": "ಗಾಬರಿಯಾಗಬೇಡಿ, ನಾನು ನಿಮ್ಮೊಂದಿಗಿದ್ದೇನೆ. ಹಂತ 1: ಅವರ ಭುಜಗಳನ್ನು ತಟ್ಟಿ 'ನೀವು ಚೆನ್ನಾಗಿದ್ದೀರಾ?' ಎಂದು ಜೋರಾಗಿ ಕೇಳಿ — ಅವರಿಗೆ ಪ್ರಜ್ಞೆ ಇದೆಯೇ?",
+            "confident": "ಪರಿಶೀಲನೆ 1: ಭುಜ ತಟ್ಟಿ ಕೇಳಿ. ವ್ಯಕ್ತಿ ಪ್ರತಿಕ್ರಿಯಿಸುತ್ತಿದ್ದಾರೆಯೇ?",
+            "options": ["ಹೌದು — ಪ್ರಜ್ಞೆ ಇದೆ (YES)", "ಇಲ್ಲ — ಪ್ರಜ್ಞೆಯಿಲ್ಲ (NO)", "ಖಚಿತವಿಲ್ಲ (NOT SURE)"],
+        },
+        "te": {
+            "panic": "భయపడకండి, నేను మీకు సహాయం చేస్తున్నాను. దశ 1: వారి భుజాలను గట్టిగా తట్టి 'మీరు బాగున్నారా?' అని అడగండి — వారు స్పృహలో ఉన్నారా?",
+            "confident": "తనిఖీ 1: భుజాలు తట్టి పిలవండి. బాధితుడు స్పందిస్తున్నారా?",
+            "options": ["అవును — స్పృహ ఉంది (YES)", "కాదు — స్పృహ లేదు (NO)", "తెలియదు (NOT SURE)"],
+        },
+        "hi": {
+            "panic": "घबराएं नहीं, मैं आपके साथ हूं। चरण 1: उनके कंधों को जोर से थपथपाएं और पूछें 'क्या आप ठीक हैं?' — क्या वे होश में हैं?",
+            "confident": "जांच 1: कंधे थपथपाकर आवाज दें। क्या व्यक्ति प्रतिक्रिया दे रहा है?",
+            "options": ["हाँ — होश में है (YES)", "नहीं — बेहोश है (NO)", "पता नहीं (NOT SURE)"],
+        },
+        "ta": {
+            "panic": "பதறாதீர்கள், நான் உங்களுடன் இருக்கிறேன். படி 1: தோள்களைத் தட்டி 'நலமாக இருக்கிறீர்களா?' என்று கேளுங்கள் — சுயநினைவு உள்ளதா?",
+            "confident": "சோதனை 1: தோள்களைத் தட்டி அழைக்கவும். பாதிக்கப்பட்டவர் பதிலளிக்கிறாரா?",
+            "options": ["ஆம் — சுயநினைவு உள்ளது (YES)", "இல்லை — சுயநினைவில்லை (NO)", "தெரியவில்லை (NOT SURE)"],
+        },
+        "ml": {
+            "panic": "പരിഭ്രമിക്കരുത്, ഞാൻ കൂടെയുണ്ട്. ഘട്ടം 1: തോളിൽ തട്ടി 'സുഖമാണോ?' എന്ന് ഉറക്കെ ചോദിക്കുക — അവർക്ക് ബോധമുണ്ടോ?",
+            "confident": "പരിശോധന 1: തോളിൽ തട്ടി വിളിക്കുക. വ്യക്തി പ്രതികരിക്കുന്നുണ്ടോ?",
+            "options": ["അതെ — ബോധമുണ്ട് (YES)", "അല്ല — ബോധമില്ല (NO)", "ഉറപ്പില്ല (NOT SURE)"],
+        },
     },
-    "ASK_BREATHING": {
-        "en": "Look closely at their chest for 5 seconds. Are they breathing normally, or making gasping or snoring sounds?",
-        "kn": "5 ಸೆಕೆಂಡುಗಳ ಕಾಲ ಎದೆಯನ್ನು ಸೂಕ್ಷ್ಮವಾಗಿ ಗಮನಿಸಿ. ಉಸಿರಾಟ ಸಹಜವಾಗಿದೆಯೇ ಅಥವಾ ಗೊರಕೆಯಂತಹ ಶಬ್ದ ಬರುತ್ತಿದೆಯೇ?",
-        "hi": "5 सेकंड तक छाती को ध्यान से देखें। क्या सांस सामान्य है, या खर्राटे जैसी आवाज आ रही है?",
-        "ta": "5 வினாடிகள் மார்பை கவனியுங்கள். சுவாசம் இயல்பாக உள்ளதா அல்லது குறட்டை போன்ற சத்தம் வருகிறதா?",
-        "te": "ఛాతీని 5 సెకన్ల పాటు గమనించండి. శ్వాస సాధారణంగా ఉందా, లేదా గురక శబ్దం వస్తోందా?",
-        "ml": "5 സെക്കൻഡ് നെഞ്ചിലേക്ക് ശ്രദ്ധിക്കുക. സാധാരണ ശ്വാസമെടുക്കുന്നുണ്ടോ അതോ കിതയ്ക്കുകയാണോ?"
+    "BREATHING": {
+        "en": {
+            "panic": "Good, keep the phone on speaker. Step 2: Look closely at their chest for 5 seconds — Are they breathing normally, or just gasping?",
+            "confident": "Dispatcher Check 2: Observe chest rise for 5 seconds. Normal breathing present?",
+            "options": ["YES — BREATHING NORMALLY", "NO — NOT BREATHING / GASPING", "NOT SURE"],
+        },
+        "kn": {
+            "panic": "ಸರಿ, ಫೋನ್ ಸ್ಪೀಕರ್‌ನಲ್ಲಿರಲಿ. ಹಂತ 2: 5 ಸೆಕೆಂಡುಗಳ ಕಾಲ ಅವರ ಎದೆಯನ್ನು ಗಮನಿಸಿ — ಅವರು ಸಾಮಾನ್ಯವಾಗಿ ಉಸಿರಾಡುತ್ತಿದ್ದಾರೆಯೇ?",
+            "confident": "ಪರಿಶೀಲನೆ 2: 5 ಸೆಕೆಂಡ್ ಎದೆಯ ಚಲನೆ ಗಮನಿಸಿ. ಸಾಮಾನ್ಯ ಉಸಿರಾಟವಿದೆಯೇ?",
+            "options": ["ಹೌದು — ಉಸಿರಾಡುತ್ತಿದ್ದಾರೆ (YES)", "ಇಲ್ಲ — ಉಸಿರಾಟವಿಲ್ಲ (NO)", "ಖಚಿತವಿಲ್ಲ (NOT SURE)"],
+        },
+        "te": {
+            "panic": "సరే, ఫోన్ స్పీకర్‌లో ఉంచండి. దశ 2: 5 సెకన్ల పాటు వారి ఛాతీని గమనించండి — వారు సాధారణంగా శ్వాస తీసుకుంటున్నారా?",
+            "confident": "తనిఖీ 2: 5 సెకన్లు ఛాతీ కదలిక చూడండి. సాధారణ శ్వాస ఉందా?",
+            "options": ["అవును — శ్వాస ఉంది (YES)", "కాదు — శ్వాస లేదు (NO)", "తెలియదు (NOT SURE)"],
+        },
+        "hi": {
+            "panic": "ठीक है, फोन स्पीकर पर रखें। चरण 2: 5 सेकंड तक उनके सीने को ध्यान से देखें — क्या वे सामान्य रूप से सांस ले रहे हैं?",
+            "confident": "जांच 2: 5 सेकंड तक छाती की गति देखें। क्या सामान्य सांस चल रही है?",
+            "options": ["हाँ — सांस चल रही है (YES)", "नहीं — सांस नहीं चल रही (NO)", "पता नहीं (NOT SURE)"],
+        },
+        "ta": {
+            "panic": "சரி, போனை ஸ்பீக்கரில் வைக்கவும். படி 2: 5 வினாடிகள் மார்பைக் கவனியுங்கள் — சாதாரணமாக மூச்சு விடுகிறார்களா?",
+            "confident": "சோதனை 2: 5 வினாடிகள் மார்பு அசைவைப் பார்க்கவும். சாதாரண சுவாசம் உள்ளதா?",
+            "options": ["ஆம் — மூச்சு விடுகிறார் (YES)", "இல்லை — மூச்சு இல்லை (NO)", "தெரியவில்லை (NOT SURE)"],
+        },
+        "ml": {
+            "panic": "ശരി, ഫോൺ സ്പീക്കറിൽ വെക്കുക. ഘട്ടം 2: 5 സെക്കൻഡ് നെഞ്ച് ശ്രദ്ധിക്കുക — സാധാരണ പോലെ ശ്വസിക്കുന്നുണ്ടോ?",
+            "confident": "പരിശോധന 2: 5 സെക്കൻഡ് നെഞ്ചിന്റെ ചലനം നോക്കുക. സാധാരണ ശ്വാസമുണ്ടോ?",
+            "options": ["അതെ — ശ്വസിക്കുന്നുണ്ട് (YES)", "അല്ല — ശ്വാസമില്ല (NO)", "ഉറപ്പില്ല (NOT SURE)"],
+        },
     },
-    "CARD_9_CPR": {
-        "en": "Those are agonal gasps, not normal breathing. We must start CPR now. Place heel of hand on center of chest between nipples, lock elbows, and push hard and fast at 110 beats per minute.",
-        "kn": "ಇದು ಸಹಜ ಉಸಿರಾಟವಲ್ಲ. ತಕ್ಷಣ ಸಿಪಿಆರ್ (CPR) ಪ್ರಾರಂಭಿಸಬೇಕು. ಎದೆಯ ಮಧ್ಯದಲ್ಲಿ ಕೈಯಿಟ್ಟು ಮೊಣಕೈ ಮಣಿಸದೆ 110 ರ ಲಯದಲ್ಲಿ ಬಲವಾಗಿ ಒತ್ತಿರಿ.",
-        "hi": "यह सामान्य सांस नहीं है। हमें तुरंत सीपीआर शुरू करना होगा। छाती के बीच में हथेली रखें, कोहनी सीधी रखें और 110 बीट प्रति मिनट की गति से जोर से दबाएं।",
-        "ta": "இது இயல்பான சுவாசம் இல்லை. உடனே CPR தொடங்க வேண்டும். மார்பின் நடுவில் கையை வைத்து முழங்கைகளை மடக்காமல் 110 BPM வேகத்தில் அழுத்தவும்.",
-        "te": "ఇది సాధారణ శ్వాస కాదు. వెంటనే CPR ప్రారంభించాలి. ఛాతీ మధ్యలో చేతిని ఉంచి మోచేతులు వంచకుండా నిమిషానికి 110 సార్లు గట్టిగా నొక్కండి.",
-        "ml": "ഇത് സാധാരണ ശ്വാസമല്ല. ഉടൻ CPR തുടങ്ങണം. നെഞ്ചിന്റെ മധ്യത്തിൽ കൈവെച്ച് കൈകൾ വളയ്ക്കാതെ 110 BPM വേഗത്തിൽ ശക്തമായി അമർത്തുക."
+    "SECONDARY_TRIAGE": {
+        "en": {
+            "panic": "Okay, they are awake/breathing. Tell me what injury you see: Are they bleeding heavily, choking, having a seizure, or in a bike crash with a helmet?",
+            "confident": "Airway/Breathing intact. Select primary trauma: Bleeding, Bike Crash + Helmet, Choking, Seizure, or Spine Pain.",
+            "options": ["HEAVY BLEEDING", "BIKE CRASH + HELMET", "CHOKING", "SEIZURE", "NECK / SPINE PAIN"],
+        },
+        "kn": {
+            "panic": "ಸರಿ, ಅವರಿಗೆ ಉಸಿರಾಟವಿದೆ. ಯಾವ ಗಾಯವಾಗಿದೆ ಎಂದು ತಿಳಿಸಿ: ತೀವ್ರ ರಕ್ತಸ್ರಾವ, ಬೈಕ್ ಅಪಘಾತ + ಹೆಲ್ಮೆಟ್, ಉಸಿರುಗಟ್ಟುವಿಕೆ, ಅಥವಾ ಫಿಟ್ಸ್?",
+            "confident": "ಮುಖ್ಯ ಗಾಯವನ್ನು ಆಯ್ಕೆಮಾಡಿ: ರಕ್ತಸ್ರಾವ, ಬೈಕ್ ಅಪಘಾತ, ಉಸಿರುಗಟ್ಟುವಿಕೆ, ಅಥವಾ ಫಿಟ್ಸ್.",
+            "options": ["ತೀವ್ರ ರಕ್ತಸ್ರಾವ (BLEEDING)", "ಬೈಕ್ ಅಪಘಾತ + ಹೆಲ್ಮೆಟ್", "ಉಸಿರುಗಟ್ಟುವಿಕೆ (CHOKING)", "ಫಿಟ್ಸ್ (SEIZURE)", "ಕುತ್ತಿಗೆ ನೋವು (SPINE)"],
+        },
+        "te": {
+            "panic": "సరే, వారికి శ్వాస ఉంది. ఏమి జరిగిందో చెప్పండి: అధిక రక్తస్రావం, బైక్ ప్రమాదం + హెల్మెట్, గొంతులో ఇరుక్కోవడం, లేదా మూర్ఛ?",
+            "confident": "ప్రధాన గాయాన్ని ఎంచుకోండి: రక్తస్రావం, బైక్ ప్రమాదం, చోకింగ్, మూర్ఛ, లేదా వెన్నెముక నొప్పి.",
+            "options": ["తీవ్ర రక్తస్రావం (BLEEDING)", "బైక్ ప్రమాదం + హెల్మెట్", "గొంతులో ఇరుక్కోవడం (CHOKING)", "మూర్ఛ (SEIZURE)", "మెడ నొప్పి (SPINE)"],
+        },
+        "hi": {
+            "panic": "ठीक है, वे सांस ले रहे हैं। बताएं क्या चोट लगी है: तेज खून बहना, बाइक दुर्घटना + हेलमेट, गला घुटना, या दौरा?",
+            "confident": "मुख्य चोट चुनें: रक्तस्राव, बाइक दुर्घटना, चोकिंग, दौरा, या गर्दन दर्द।",
+            "options": ["तेज रक्तस्राव (BLEEDING)", "बाइक दुर्घटना + हेलमेट", "गला घुटना (CHOKING)", "दौरा (SEIZURE)", "गर्दन दर्द (SPINE)"],
+        },
+        "ta": {
+            "panic": "சரி, சுவாசம் உள்ளது. என்ன காயம் என்று சொல்லுங்கள்: அதிக இரத்தப்போக்கு, பைக் விபத்து + ஹெல்மெட், மூச்சுத்திணறல், அல்லது வலிப்பு?",
+            "confident": "முக்கிய காயத்தைத் தேர்ந்தெடுக்கவும்: இரத்தப்போக்கு, பைக் விபத்து, மூச்சுத்திணறல், அல்லது வலிப்பு.",
+            "options": ["இரத்தப்போக்கு (BLEEDING)", "பைக் விபத்து + ஹெல்மெட்", "மூச்சுத்திணறல் (CHOKING)", "வலிப்பு (SEIZURE)", "கழுத்து வலி (SPINE)"],
+        },
+        "ml": {
+            "panic": "ശരി, ശ്വാസമുണ്ട്. എന്ത് പരിക്കാണ് ഉള്ളതെന്ന് പറയുക: അമിത രക്തസ്രാവം, ബൈക്ക് അപകടം + ഹെൽമെറ്റ്, ശ്വാസംമുട്ടൽ, അല്ലെങ്കിൽ അപസ്മാരം?",
+            "confident": "പ്രധാന പരിക്ക് തിരഞ്ഞെടുക്കുക: രക്തസ്രാവം, ബൈക്ക് അപകടം, ശ്വാസംമുട്ടൽ, അല്ലെങ്കിൽ അപസ്മാരം.",
+            "options": ["രക്തസ്രാവം (BLEEDING)", "ബൈക്ക് അപകടം + ഹെൽമെറ്റ്", "ശ്വാസംമുട്ടൽ (CHOKING)", "അപസ്മാരം (SEIZURE)", "കഴുത്ത് വേദന (SPINE)"],
+        },
     },
-    "CARD_30_BLEEDING": {
-        "en": "Take a clean cloth or shirt. Press down as hard as you can directly on the wound with both hands. Do NOT lift hands to check. If soaked, put another cloth on top.",
-        "kn": "ಸ್ವಚ್ಛವಾದ ಬಟ್ಟೆಯನ್ನು ಗಾಯದ ಮೇಲಿಟ್ಟು ಎರಡೂ ಕೈಗಳಿಂದ ಬಲವಾಗಿ ಒತ್ತಿ ಹಿಡಿಯಿರಿ. ರಕ್ತ ನೋಡಲು ಕೈ ತೆಗೆಯಬೇಡಿ. ಬಟ್ಟೆ ನೆನೆದರೆ ಮತ್ತೊಂದು ಬಟ್ಟೆಯನ್ನು ಮೇಲಿಡಿ.",
-        "hi": "साफ कपड़ा घाव पर रखें और दोनों हाथों की पूरी ताकत से लगातार दबाए रखें। देखने के लिए हाथ न उठाएं। कपड़ा भीग जाए तो उसके ऊपर दूसरा कपड़ा रखें।",
-        "ta": "சுத்தமான துணியை காயத்தின் மீது வைத்து இரு கைகளாலும் முழு பலத்துடன் அழுத்தவும். கையை எடுக்க வேண்டாம். துணி நனைந்தால் மேலே மற்றொரு துணியை வைக்கவும்.",
-        "te": "శుభ్రమైన గుడ్డను గాయంపై ఉంచి రెండు చేతులతో గట్టిగా అదిమి పట్టుకోండి. చూడటానికి చేతిని తీయవద్దు. బట్ట తడిస్తే దానిపైనే మరొకటి ఉంచండి.",
-        "ml": "വൃത്തിയുള്ള തുണികൊണ്ട് മുറിവിൽ ഇരു കൈകളും ഉപയോഗിച്ച് ശക്തിയായി അമർത്തിപ്പിടിക്കുക. കൈ മാറ്റരുത്. തുണി നനഞ്ഞാൽ മുകളിൽ അടുത്ത തുണി വെക്കുക."
-    },
-    "BLEEDING_AND_HELMET": {
-        "en": "CRITICAL: Strictly DO NOT remove the helmet or twist the neck, as this causes permanent paralysis. Press a clean cloth firmly on the bleeding wound and keep the head completely still.",
-        "kn": "ಕಟ್ಟುನಿಟ್ಟಿನ ನಿಯಮ: ಹೆಲ್ಮೆಟ್ ಯಾವುದೇ ಕಾರಣಕ್ಕೂ ತೆಗೆಯಬೇಡಿ ಮತ್ತು ಕುತ್ತಿಗೆ ಅಲುಗಾಡಿಸಬೇಡಿ. ಬಟ್ಟೆಯಿಂದ ಗಾಯವನ್ನು ಒತ್ತಿ ಹಿಡಿದು ತಲೆಯನ್ನು ಅಲುಗಾಡದಂತೆ ಇರಿಸಿ.",
-        "hi": "सख्त नियम: हेलमेट बिल्कुल न उतारें और गर्दन को न हिलाएं, इससे लकवा हो सकता है। घाव पर कपड़ा दबाएं और सिर को स्थिर रखें।",
-        "ta": "ஹெல்மெட்டை கழற்ற வேண்டாம், கழுத்தை அசைக்க வேண்டாம். காயத்தின் மீது துணியை வைத்து அழுத்தி, தலையை அசையாமல் பிடிக்கவும்.",
-        "te": "హెల్మెట్ తీయవద్దు, మెడను కదల్చవద్దు. గాయంపై గుడ్డతో గట్టిగా నొక్కుతూ తలను కదలకుండా పట్టుకోండి.",
-        "ml": "ഹെൽമെറ്റ് മാറ്റരുത്, കഴുത്ത് അനക്കരുത്. മുറിവിൽ തുണിവെച്ച് അമർത്തി തല അനങ്ങാതെ പിടിക്കുക."
-    },
-    "CARD_11_CHOKING": {
-        "en": "Airway blocked. Lean them forward. Deliver 5 sharp back blows between the shoulder blades with heel of hand. If still blocked, give 5 upward abdominal thrusts above the navel.",
-        "kn": "ಉಸಿರುಗಟ್ಟುವಿಕೆ: ವ್ಯಕ್ತಿಯನ್ನು ಮುಂದಕ್ಕೆ ಬಗ್ಗಿಸಿ ಬೆನ್ನಿನ ಮಧ್ಯೆ 5 ಬಾರಿ ಬಲವಾಗಿ ತಟ್ಟಿ. ನಂತರ ಹೊಕ್ಕುಳಿನ ಮೇಲ್ಭಾಗದಲ್ಲಿ 5 ಬಾರಿ ಮೇಲ್ಮುಖವಾಗಿ ಜಗ್ಗಿರಿ.",
-        "hi": "गला अवरुद्ध है। आगे झुकाएं और दोनों कंधों के बीच 5 बार थपथपाएं। राहत न मिले तो नाभि के ठीक ऊपर 5 बार अंदर और ऊपर की ओर झटका दें।",
-        "ta": "தொண்டை அடைப்பு: முன்னோக்கி சாய்த்து தோள்பட்டை நடுவில் 5 முறை தட்டவும். பிறகு தொப்புளுக்கு மேலே 5 முறை மேல்நோக்கி அழுத்தவும்.",
-        "te": "గొంతు అడ్డంకి: ముందుకు వంచి భుజాల మధ్య 5 సార్లు గట్టిగా కొట్టండి. తగ్గకపోతే బొడ్డు పైభాగంలో 5 సార్లు పైకి నొక్కండి.",
-        "ml": "തൊണ്ടയിൽ തടസ്സം: മുന്നോട്ട് ചരിച്ച് മുതുകിൽ 5 തവണ തട്ടുക. മാറിയില്ലെങ്കിൽ പൊക്കിളിന് മുകളിൽ 5 തവണ മുകളിലേക്ക് അമർത്തുക."
-    },
-    "CARD_12_SEIZURE": {
-        "en": "Active Seizure: Do NOT hold them down and do NOT put anything in their mouth. Clear hard furniture away and place a folded jacket gently under their head.",
-        "kn": "ಫಿಟ್ಸ್/ಸೆಳವು: ವ್ಯಕ್ತಿಯನ್ನು ಹಿಡಿದಿಡಬೇಡಿ ಮತ್ತು ಬಾಯಿಗೆ ಏನನ್ನೂ ಹಾಕಬೇಡಿ. ಸುತ್ತಲಿನ ವಸ್ತುಗಳನ್ನು ದೂರ ಸರಿಸಿ ತಲೆಯ ಕೆಳಗೆ ಮೃದುವಾದ ಬಟ್ಟೆ ಇಡಿ.",
-        "hi": "दौरा: व्यक्ति को जबरन न पकड़ें और मुंह में कुछ न डालें। आसपास से कठोर वस्तुएं हटाएं और सिर के नीचे मुड़ा हुआ कपड़ा रखें।",
-        "ta": "வலிப்பு: நபரை அழுத்திப் பிடிக்காதீர்கள், வாயில் எதையும் வைக்காதீர்கள். கூர்மையான பொருட்களை அகற்றி தலைக்கு அடியில் மென்மையான துணியை வைக்கவும்.",
-        "te": "ఫిట్స్: బాధితుడిని బలవంతంగా పట్టుకోవద్దు మరియు నోట్లో ఏమీ పెట్టవద్దు. చుట్టుపక్కల వస్తువులను తొలగించి తల కింద మెత్తటి గుడ్డ ఉంచండి.",
-        "ml": "ഫിക്സ്: രോഗിയെ ബലമായി പിടിക്കരുത്, വായിൽ ഒന്നും വെക്കരുത്. തറയിലെ തടസ്സങ്ങൾ മാറ്റി തലയ്ക്കടിയിൽ തുണി വെക്കുക."
-    },
-    "CARD_28_STROKE": {
-        "en": "Stroke Assessment: Check FAST. Smile: Is one side of the face drooping? Arms: Can they raise both arms? Speech: Is their speech slurred?",
-        "kn": "ಪಾರ್ಶ್ವವಾಯು (Stroke) ಪರೀಕ್ಷೆ: ಮುಖದ ಒಂದು ಬದಿ ವಾಲಿದೆಯೇ? ಎರಡೂ ಕೈಗಳನ್ನು ಎತ್ತಲು ಸಾಧ್ಯವೇ? ಮಾತು ತೊದಲುತ್ತಿದೆಯೇ?",
-        "hi": "स्ट्रोक जांच (FAST): क्या चेहरे का एक हिस्सा लटक रहा है? क्या दोनों हाथ उठा पा रहे हैं? क्या बोली लड़खड़ा रही है?",
-        "ta": "பக்கவாதம்: முகம் ஒருபுறம் கோணுகிறதா? இரு கைகளையும் உயர்த்த முடிகிறதா? பேச்சு குழறுகிறதா?",
-        "te": "పక్షవాతం (FAST): ముఖం ఒకవైపు వాలిపోయిందా? రెండు చేతులు ఎత్తగలుగుతున్నారా? మాట స్పష్టంగా లేదా?",
-        "ml": "സ്ട്രോക്ക്: മുഖം ഒരു വശത്തേക്ക് കോടുന്നുണ്ടോ? ഇരു കൈകളും ഉയർത്താമോ? സംസാരത്തിൽ കുഴച്ചിലുണ്ടോ?"
-    }
 }
 
+HELPER_MODE_MESSAGE = {
+    "en": "FIND A HELPER MODE ACTIVE: If you feel unable to perform first aid alone, shout 'HELP! MEDICAL EMERGENCY!' to nearby bystanders. Hand them this phone on speaker, ask one person to call 112/911, and tap below to open the visual guide together.",
+    "kn": "ಸಹಾಯಕರನ್ನು ಹುಡುಕಿ: ನಿಮಗೆ ಒಬ್ಬರೇ ಮಾಡಲು ಸಾಧ್ಯವಾಗದಿದ್ದರೆ 'ಸಹಾಯ ಮಾಡಿ! ತುರ್ತು ಪರಿಸ್ಥಿತಿ!' ಎಂದು ಕೂಗಿ. ಒಬ್ಬರಿಗೆ 112 ಗೆ ಕರೆ ಮಾಡಲು ಹೇಳಿ ಮತ್ತು ಕೆಳಗಿನ ಮಾರ್ಗದರ್ಶಿ ತೆರೆಯಿರಿ.",
+    "te": "సహాయకుడిని పిలవండి: మీరు ఒంటరిగా చేయలేకపోతే 'సహాయం చేయండి! అత్యవసర పరిస్థితి!' అని గట్టిగా పిలవండి. ఒకరిని 112 కి కాల్ చేయమని చెప్పి క్రింది గైడ్ తెరవండి.",
+    "hi": "मददगार बुलाएं: यदि आप अकेले करने में असमर्थ हैं, तो जोर से 'मदद करें! मेडिकल इमरजेंसी!' चिल्लाएं। किसी को 112 पर कॉल करने को कहें और नीचे गाइड खोलें।",
+    "ta": "உதவியாளரை அழையுங்கள்: தனியாக செய்ய முடியாவிட்டால் 'உதவி! அவசர நிலை!' என்று சத்தமாக அழையுங்கள். ஒருவரை 112-க்கு அழைக்கச் சொல்லி கீழே உள்ள வழிகாட்டியைத் திறக்கவும்.",
+    "ml": "സഹായിയെ വിളിക്കുക: ഒറ്റയ്ക്ക് ചെയ്യാൻ കഴിയുന്നില്ലെങ്കിൽ 'സഹായിക്കൂ! അടിയന്തര സാഹചര്യം!' എന്ന് ഉറക്കെ വിളിക്കുക. ഒരാളോട് 112 വിളിക്കാൻ പറഞ്ഞ് താഴെയുള്ള ഗൈഡ് തുറക്കുക.",
+}
+
+@app.get("/")
+def home():
+    return {"message": "RapidAid EMD Dispatcher Engine v3.5 is Running!"}
+
 @app.post("/api/analyze-scenario")
-def analyze_scenario(req: EMDRequest):
-    raw_text = req.user_speech.strip()
-    text = raw_text.lower()
-    
-    detected_lang = detect_script(raw_text)
-    lang = detected_lang if detected_lang != "en" else req.language
-    if lang not in ["en", "hi", "kn", "ta", "te", "ml"]:
-        lang = "en"
+def analyze_scenario(req: ScenarioRequest):
+    lang = detect_indic_language(req.text, req.language)
+    t = req.text.lower()
+    stage = req.session_stage.upper()
+    detected_proto = classify_protocol(req.text) or req.pending_protocol
 
-    is_yes = bool(re.search(r"\b(yes|yeah|yep|ha|haan|avunu|sari|aam)\b|ಹೌದು|हाँ|ஆம்|అవును|ಅതെ", text))
-    is_no = bool(re.search(r"\b(no|nope|nah|nahi|na|illa|ledu|kaadu)\b|ಇಲ್ಲ|नहीं|இல்லை|లేదు|కాదు|ഇല്ല", text))
-    is_not_sure = bool(re.search(r"\b(not sure|don't know|dont know|maybe|unknown)\b|ಗೊತ್ತಿಲ್ಲ|पता नहीं|தெரியாது|తెలియదు|അറിയില്ല", text))
+    is_yes = any(w in t for w in ["yes", "awake", "breathing normally", "ಹೌದು", "అవును", "हाँ", "ஆம்", "അതെ"])
+    is_no = any(w in t for w in ["no", "unresponsive", "not breathing", "gasp", "not sure", "ಇಲ್ಲ", "ಖಚಿತವಿಲ್ಲ", "కాదు", "తెలియదు", "नहीं", "पता नहीं", "இல்லை", "தெரியவில்லை", "അല്ല", "ഉറപ്പില്ല"])
 
-    stage = req.session_stage
-
-    # Regex indicators for primary complaints
-    agonal_indicators = r"(gasp|snoring|weird sound|agonal|struggling|breathing stopped|not breathing|ಉಸಿರಾಡುತ್ತಿಲ್ಲ|गैसपिंग|सांस बंद|சுவாசம் இல்லை|శ్వాస లేదు)"
-    bleeding_indicators = r"(bleed|blood|cut|wound|stab|spurting|రక్తం|గాయం|ರಕ್ತ|ಗಾಯ|खून|घाव|ரத்தம்|காயம்|ചോര|മുറിവ്)"
-    helmet_indicators = r"(helmet|neck|spine|bike|crash|motorcycle|scooter|ಆಕ್ಸಿಡೆಂಟ್|ಹೆಲ್ಮೆಟ್|हादसा|हेलमेट|விபத்து|ஹெல்மெட்|యాక్సిడెంట్|హెల్మెట్|ബൈക്ക്|ഹെൽമെറ്റ്)"
-    choking_indicators = r"(chok|throat|food stuck|can't breathe|swallowed|ಗಂಟಲು|गले में अटक|दम घुट|திணறல்|గొంతు|തൊണ്ട)"
-    seizure_indicators = r"(seizure|convulsion|shaking|fits|epilepsy|ಫಿಟ್ಸ್|ಸೆಳವು|दौरा|झटके|வலிப்பு|ఫిట్స్|കുഴഞ്ഞു)"
-    stroke_indicators = r"(stroke|paralysis|droop|slurred|numbness|face drop|ಪಾರ್ಶ್ವವಾಯು|लकवा|பக்கவாதம்|పక్షవాతం|സ്ട്രോക്ക്)"
-
-    # --- IMMEDIATE OVERRIDE: Check for Dual Emergency ---
-    has_bleeding = bool(re.search(bleeding_indicators, text) and not is_no)
-    has_helmet = bool(re.search(helmet_indicators, text))
-    if has_bleeding and has_helmet:
+    # If user explicitly picked a specific injury card or named an injury directly
+    if detected_proto in {"BLEEDING_AND_HELMET", "SEIZURE", "CHOKING", "SPINAL_CAUTION", "BLEEDING"} and stage == "INTAKE":
+        # Ask quick safety/breathing check first like a real dispatcher, while keeping protocol ready
+        q = DISPATCH_QUESTIONS["CONSCIOUSNESS"].get(lang, DISPATCH_QUESTIONS["CONSCIOUSNESS"]["en"])
+        tone_key = "confident" if req.confidence_mode == "CONFIDENT" else "panic"
+        reply = q[tone_key]
+        if req.confidence_mode == "HELPER":
+            reply = HELPER_MODE_MESSAGE.get(lang, HELPER_MODE_MESSAGE["en"])
         return {
-            "resolved_protocol": "BLEEDING_AND_HELMET",
-            "spoken_reassurance": DISPATCHER_SCRIPTS["BLEEDING_AND_HELMET"][lang],
-            "next_stage": "ACTIVE_COACHING",
-            "quick_options": ["PRESSURE APPLIED", "MEDICS ARRIVED", "CALL 112"],
-            "language": lang
+            "detected_language": lang,
+            "protocol": detected_proto,
+            "next_stage": "CONSCIOUSNESS",
+            "response": reply,
+            "options": q["options"],
         }
 
-    # --- IMMEDIATE OVERRIDE: Choking ---
-    if re.search(choking_indicators, text):
+    # Stage 1 -> Stage 2: Ask Consciousness Question
+    if stage == "INTAKE":
+        q = DISPATCH_QUESTIONS["CONSCIOUSNESS"].get(lang, DISPATCH_QUESTIONS["CONSCIOUSNESS"]["en"])
+        tone_key = "confident" if req.confidence_mode == "CONFIDENT" else "panic"
+        reply = HELPER_MODE_MESSAGE.get(lang, HELPER_MODE_MESSAGE["en"]) if req.confidence_mode == "HELPER" else q[tone_key]
         return {
-            "resolved_protocol": "CHOKING",
-            "spoken_reassurance": DISPATCHER_SCRIPTS["CARD_11_CHOKING"][lang],
-            "next_stage": "ACTIVE_COACHING",
-            "quick_options": ["OBJECT EXPELLED", "UNCONSCIOUS", "CALL 112"],
-            "language": lang
+            "detected_language": lang,
+            "protocol": detected_proto or None,
+            "next_stage": "CONSCIOUSNESS",
+            "response": reply,
+            "options": q["options"],
         }
 
-    # --- IMMEDIATE OVERRIDE: Active Seizures ---
-    if re.search(seizure_indicators, text):
-        return {
-            "resolved_protocol": "SEIZURE",
-            "spoken_reassurance": DISPATCHER_SCRIPTS["CARD_12_SEIZURE"][lang],
-            "next_stage": "ACTIVE_COACHING",
-            "quick_options": ["SHAKING STOPPED", "CALL 112"],
-            "language": lang
-        }
-
-    # --- IMMEDIATE OVERRIDE: Stroke ---
-    if re.search(stroke_indicators, text):
-        return {
-            "resolved_protocol": "STROKE",
-            "spoken_reassurance": DISPATCHER_SCRIPTS["CARD_28_STROKE"][lang],
-            "next_stage": "ACTIVE_COACHING",
-            "quick_options": ["SYMPTOMS PRESENT", "NORMAL", "CALL 112"],
-            "language": lang
-        }
-
-    # --- EMD STAGE 1: CASE ENTRY (Consciousness Check) ---
-    if stage == "INITIAL":
-        if re.search(agonal_indicators, text) or "unconscious" in text or "collapsed" in text or "fainted" in text:
+    # Stage 2 -> Stage 3: User answered Consciousness check
+    if stage == "CONSCIOUSNESS":
+        if is_yes and not is_no:
+            # Person is awake! Move to Secondary Trauma Triage (or launch known trauma protocol)
+            if detected_proto:
+                return {
+                    "detected_language": lang,
+                    "protocol": detected_proto,
+                    "next_stage": "ACTIVE_RESCUE",
+                    "response": "Understood — they are awake. Tap the red guide button below to start immediate step-by-step care while keeping them calm.",
+                    "options": [],
+                }
+            q = DISPATCH_QUESTIONS["SECONDARY_TRIAGE"].get(lang, DISPATCH_QUESTIONS["SECONDARY_TRIAGE"]["en"])
+            tone_key = "confident" if req.confidence_mode == "CONFIDENT" else "panic"
             return {
-                "resolved_protocol": None,
-                "spoken_reassurance": DISPATCHER_SCRIPTS["ASK_BREATHING"][lang],
-                "next_stage": "CHECK_BREATHING",
-                "quick_options": ["NORMAL BREATHING", "GASPING / NO BREATHING", "NOT SURE"],
-                "language": lang
-            }
-        if has_bleeding:
-            return {
-                "resolved_protocol": "BLEEDING",
-                "spoken_reassurance": DISPATCHER_SCRIPTS["CARD_30_BLEEDING"][lang],
-                "next_stage": "ACTIVE_COACHING",
-                "quick_options": ["PRESSURE APPLIED", "BLEEDING SOAKED THROUGH", "CALL 112"],
-                "language": lang
-            }
-        return {
-            "resolved_protocol": None,
-            "spoken_reassurance": DISPATCHER_SCRIPTS["SPEAKER_REMINDER"][lang],
-            "next_stage": "CHECK_CONSCIOUSNESS",
-            "quick_options": ["YES - AWAKE & TALKING", "NO - UNRESPONSIVE", "NOT SURE"],
-            "language": lang
-        }
-
-    # --- EMD STAGE 2: CONSCIOUSNESS ASSESSMENT ---
-    if stage == "CHECK_CONSCIOUSNESS":
-        if is_no or is_not_sure or "unresponsive" in text:
-            return {
-                "resolved_protocol": None,
-                "spoken_reassurance": DISPATCHER_SCRIPTS["ASK_BREATHING"][lang],
-                "next_stage": "CHECK_BREATHING",
-                "quick_options": ["NORMAL BREATHING", "NOT BREATHING / GASPING", "NOT SURE"],
-                "language": lang
+                "detected_language": lang,
+                "protocol": None,
+                "next_stage": "SECONDARY_TRIAGE",
+                "response": q[tone_key],
+                "options": q["options"],
             }
         else:
+            # Unresponsive or Not Sure -> Must check breathing immediately!
+            q = DISPATCH_QUESTIONS["BREATHING"].get(lang, DISPATCH_QUESTIONS["BREATHING"]["en"])
+            tone_key = "confident" if req.confidence_mode == "CONFIDENT" else "panic"
             return {
-                "resolved_protocol": None,
-                "spoken_reassurance": "Understood. Is there severe bleeding, difficulty speaking, or chest pain?",
-                "next_stage": "CHECK_COMPLAINT",
-                "quick_options": ["SEVERE BLEEDING", "CHEST PAIN", "SLURRED SPEECH", "SAFE RESTING"],
-                "language": lang
+                "detected_language": lang,
+                "protocol": detected_proto or None,
+                "next_stage": "BREATHING",
+                "response": q[tone_key],
+                "options": q["options"],
             }
 
-    # --- EMD STAGE 3: BREATHING ASSESSMENT (Agonal Gasp Detection) ---
-    if stage == "CHECK_BREATHING":
-        if is_no or is_not_sure or re.search(agonal_indicators, text) or "gasp" in text:
+    # Stage 3 -> Stage 4: User answered Breathing check (Agonal Gasp Override!)
+    if stage == "BREATHING":
+        if is_yes and not is_no:
+            # Unresponsive BUT breathing normally -> Recovery Position / Secondary Injury Check
+            final_proto = detected_proto or "SPINAL_CAUTION"
             return {
-                "resolved_protocol": "CPR",
-                "spoken_reassurance": DISPATCHER_SCRIPTS["CARD_9_CPR"][lang],
-                "next_stage": "ACTIVE_COACHING",
-                "quick_options": ["START 110 BPM CPR", "THEY ARE VOMITING", "MEDICS ARRIVED"],
-                "language": lang
+                "detected_language": lang,
+                "protocol": final_proto,
+                "next_stage": "ACTIVE_RESCUE",
+                "response": "They are breathing normally. Protect their airway and spine — tap the red button below for immediate visual steps.",
+                "options": [],
             }
         else:
+            # Not breathing, gasping (Agonal Gasps), or Not Sure -> Immediate CPR!
             return {
-                "resolved_protocol": "SPINAL_CAUTION",
-                "spoken_reassurance": "Normal breathing confirmed. Place them on their side in the recovery position. Do not leave them alone. Unlock the front door for paramedics.",
-                "next_stage": "ACTIVE_COACHING",
-                "quick_options": ["RECOVERY POSITION", "CALL 112"],
-                "language": lang
+                "detected_language": lang,
+                "protocol": "CPR",
+                "next_stage": "ACTIVE_RESCUE",
+                "response": "CRITICAL: Absent breathing or agonal gasps detected. Start 110 BPM chest compressions immediately! Tap the red button below for live CPR pacing and video.",
+                "options": [],
             }
 
-    # --- EMD STAGE 4: COMPLICATION HANDLING (Vomiting during CPR) ---
-    if "vomit" in text or "gurgling" in text:
-        return {
-            "resolved_protocol": "SPINAL_CAUTION",
-            "spoken_reassurance": "Stop compressions right now! Roll the person like a log onto their side facing you. Clear out their mouth with your fingers so they do not choke. Tell me when the mouth is clear.",
-            "next_stage": "AIRWAY_CLEARED_CHECK",
-            "quick_options": ["MOUTH IS CLEAR - RESUME CPR"],
-            "language": lang
-        }
-
-    if stage == "AIRWAY_CLEARED_CHECK":
-        return {
-            "resolved_protocol": "CPR",
-            "spoken_reassurance": "Roll them flat on their back again immediately. Hands back in the center of the chest. Resume pumping hard and fast at 110 beats per minute!",
-            "next_stage": "ACTIVE_COACHING",
-            "quick_options": ["START 110 BPM CPR", "MEDICS ARRIVED"],
-            "language": lang
-        }
-
-    # Default fallback
+    # Stage 4: Secondary Triage resolution
+    final_proto = detected_proto or "BLEEDING"
     return {
-        "resolved_protocol": "CPR",
-        "spoken_reassurance": DISPATCHER_SCRIPTS["CARD_9_CPR"][lang],
-        "next_stage": "ACTIVE_COACHING",
-        "quick_options": ["START CPR", "CALL 112"],
-        "language": lang
+        "detected_language": lang,
+        "protocol": final_proto,
+        "next_stage": "ACTIVE_RESCUE",
+        "response": "Emergency pathway locked. Tap the red button below to follow the step-by-step visual and video rescue guide.",
+        "options": [],
     }
 
 @app.get("/api/tts")
-def voice_stream(text: str = Query(...), lang: str = Query("en")):
-    clean_lang = lang if lang in {'en', 'hi', 'kn', 'ta', 'te', 'ml'} else 'en'
+def voice_stream(text: str = Query(..., min_length=1), lang: str = Query("en")):
+    safe_lang = lang if lang in SUPPORTED_LANGS else "en"
     try:
-        tts = gTTS(text=text, lang=clean_lang, slow=False)
+        tts = gTTS(text=text, lang=safe_lang, slow=False)
         buffer = io.BytesIO()
         tts.write_to_fp(buffer)
         buffer.seek(0)
-        return StreamingResponse(buffer, media_type="audio/mp3", headers={"Content-Disposition": "inline; filename=speech.mp3"})
+        return StreamingResponse(
+            buffer,
+            media_type="audio/mpeg",
+            headers={"Content-Disposition": "inline; filename=speech.mp3"},
+        )
     except Exception:
-        fallback = gTTS(text=text, lang='en', slow=False)
-        buffer = io.BytesIO()
-        fallback.write_to_fp(buffer)
-        buffer.seek(0)
-        return StreamingResponse(buffer, media_type="audio/mp3", headers={"Content-Disposition": "inline; filename=speech.mp3"})
-
-@app.get("/api/health")
-def health_check():
-    return {"status": "online", "mode": "EMD Dispatch Engine"}
+        return Response(status_code=503, content="TTS upstream unavailable")
